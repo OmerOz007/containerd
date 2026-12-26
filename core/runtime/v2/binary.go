@@ -26,6 +26,7 @@ import (
 	gruntime "runtime"
 
 	"github.com/containerd/containerd/api/runtime/task/v2"
+	apitypes "github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/core/runtime"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
@@ -63,20 +64,21 @@ type binary struct {
 	env                    []string
 }
 
-func (b *binary) Start(ctx context.Context, opts *types.Any, onClose func()) (_ *shim, err error) {
+func (b *binary) Start(ctx context.Context, opts *types.Any, sandboxCfg *apitypes.LinuxSandboxConfig, onClose func()) (_ *shim, err error) {
 	cmd, err := command(
 		ctx,
 		&commandConfig{
-			ID:           b.bundle.ID,
-			RuntimePath:  b.runtime,
-			GRPCAddress:  b.containerdAddress,
-			TTRPCAddress: b.containerdTTRPCAddress,
-			WorkDir:      b.bundle.Path,
-			Opts:         opts,
-			Env:          b.env,
-			LogLevel:     log.GetLevel(),
-			Action:       "start",
-			SocketDir:    b.socketDir,
+			ID:            b.bundle.ID,
+			RuntimePath:   b.runtime,
+			GRPCAddress:   b.containerdAddress,
+			TTRPCAddress:  b.containerdTTRPCAddress,
+			WorkDir:       b.bundle.Path,
+			Opts:          opts,
+			SandboxConfig: sandboxCfg,
+			Env:           b.env,
+			LogLevel:      log.GetLevel(),
+			Action:        "start",
+			SocketDir:     b.socketDir,
 		})
 	if err != nil {
 		return nil, err
@@ -152,6 +154,18 @@ func (b *binary) Start(ctx context.Context, opts *types.Any, onClose func()) (_ 
 }
 
 func (b *binary) Delete(ctx context.Context) (*runtime.Exit, error) {
+	managedTask, err := isManagedTaskBundle(b.bundle.Path)
+	if err != nil {
+		return nil, fmt.Errorf("check managed task bundle %s: %w", b.bundle.ID, err)
+	}
+	if managedTask {
+		log.G(ctx).WithField("id", b.bundle.ID).Info("cleaning up managed sandbox task bundle")
+		if err := b.bundle.Delete(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
 	log.G(ctx).WithField("id", b.bundle.ID).Info("cleaning up dead shim")
 
 	// On Windows and FreeBSD, the current working directory of the shim should

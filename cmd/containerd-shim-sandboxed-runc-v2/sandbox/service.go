@@ -21,6 +21,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -39,6 +40,8 @@ import (
 	"github.com/containerd/typeurl/v2"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
+	"github.com/containerd/containerd/v2/internal/sandboxreclaim"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 	"github.com/containerd/containerd/v2/pkg/shutdown"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
@@ -57,7 +60,140 @@ const (
 	stateNotReady = "SANDBOX_NOTREADY"
 )
 
+// LifecyclePluginID is the InternalPlugin ID of the per-shim sandbox
+// lifecycle shared with the task service wrapper.
+const LifecyclePluginID = "sandbox-lifecycle"
+
+// TaskConfig holds the placement and runtime state shared by the sandbox's tasks.
+type TaskConfig struct {
+	SandboxID      string
+	Bundle         string
+	WorkloadParent string
+	RuntimeRoot    string
+	SystemdCgroup  bool
+}
+
+// Lifecycle coordinates sandbox readiness and stop draining with task launch
+// RPCs (Create, Start, Exec) inside the same shim process. A non-empty
+// runtimeRoot indicates that the shim owns private runtime state and
+// kernel-enforced cgroup boundaries; empty selects the legacy runc lifecycle.
+type Lifecycle struct {
+	runtimeRoot string
+
+	mu       sync.Mutex
+	ready    bool
+	stopping bool
+	inFlight int
+	drained  chan struct{}
+	taskCfg  TaskConfig
+}
+
+// NewLifecycle returns a new per-shim sandbox lifecycle. A non-empty
+// privateRuntimeRoot indicates managed sandbox ownership; empty preserves the
+// legacy runc lifecycle.
+func NewLifecycle(privateRuntimeRoot string) *Lifecycle {
+	return &Lifecycle{runtimeRoot: privateRuntimeRoot}
+}
+
+// RuntimeRoot returns the shim's private runc state root, or "" in the legacy
+// runc lifecycle.
+func (l *Lifecycle) RuntimeRoot() string {
+	if l == nil {
+		return ""
+	}
+	return l.runtimeRoot
+}
+
+// Managed reports whether this shim owns private runtime state and
+// kernel-enforced cgroup boundaries.
+func (l *Lifecycle) Managed() bool {
+	return l.RuntimeRoot() != ""
+}
+
+// MarkReady publishes the managed task config and admits task launches.
+func (l *Lifecycle) MarkReady(cfg TaskConfig) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopping {
+		return fmt.Errorf("sandbox %q is stopping: %w", cfg.SandboxID, errdefs.ErrFailedPrecondition)
+	}
+	l.taskCfg = cfg
+	l.ready = true
+	return nil
+}
+
+// IsStopping reports whether the sandbox has entered stop/shutdown.
+func (l *Lifecycle) IsStopping() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stopping
+}
+
+// BeginLaunch admits a task launch RPC when the sandbox is ready and not
+// stopping, returning the sandbox task config and a release callback that must
+// be called when the RPC finishes.
+func (l *Lifecycle) BeginLaunch() (TaskConfig, func(), error) {
+	l.mu.Lock()
+	if l.stopping {
+		l.mu.Unlock()
+		return TaskConfig{}, nil, fmt.Errorf("sandbox is stopping or stopped: %w", errdefs.ErrFailedPrecondition)
+	}
+	if !l.ready {
+		l.mu.Unlock()
+		return TaskConfig{}, nil, fmt.Errorf("sandbox is not ready: %w", errdefs.ErrFailedPrecondition)
+	}
+	l.inFlight++
+	cfg := l.taskCfg
+	l.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			l.mu.Lock()
+			l.inFlight--
+			if l.inFlight == 0 && l.drained != nil {
+				close(l.drained)
+				l.drained = nil
+			}
+			l.mu.Unlock()
+		})
+	}
+	return cfg, release, nil
+}
+
+// BeginStop fences further task launches and waits for in-flight launches to
+// finish or ctx to be canceled.
+func (l *Lifecycle) BeginStop(ctx context.Context) error {
+	l.mu.Lock()
+	l.stopping = true
+	l.ready = false
+	if l.inFlight == 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	ch := l.drained
+	if ch == nil {
+		ch = make(chan struct{})
+		l.drained = ch
+	}
+	l.mu.Unlock()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func init() {
+	registry.Register(&plugin.Registration{
+		Type: plugins.InternalPlugin,
+		ID:   LifecyclePluginID,
+		InitFn: func(ic *plugin.InitContext) (any, error) {
+			return NewLifecycle(PrivateRuntimeRoot()), nil
+		},
+	})
 	registry.Register(&plugin.Registration{
 		Type: plugins.TTRPCPlugin,
 		ID:   "sandbox",
@@ -69,7 +205,11 @@ func init() {
 			if err != nil {
 				return nil, err
 			}
-			return NewService(ss.(shutdown.Service)), nil
+			lc, err := ic.GetByID(plugins.InternalPlugin, LifecyclePluginID)
+			if err != nil {
+				return nil, err
+			}
+			return NewServiceWithLifecycle(ss.(shutdown.Service), lc.(*Lifecycle)), nil
 		},
 	})
 }
@@ -77,16 +217,22 @@ func init() {
 // Service implements the sandbox ttrpc service. containerd starts one shim per
 // sandbox, so a Service hosts at most one.
 type Service struct {
-	shutdown shutdown.Service
+	shutdown  shutdown.Service
+	lifecycle *Lifecycle
+
+	prepareWorkload func(bundle, id, podParent string, systemd bool) (string, error)
 
 	mu      sync.Mutex
 	sandbox *instance
 }
 
 type instance struct {
-	cfg    *Config
-	bundle string
-	pins   Pins
+	cfg            *Config
+	bundle         string
+	workloadParent string
+	runtimeRoot    string
+	systemdCgroup  bool
+	pins           Pins
 	// attachments are what CRI uses for each container of the pod.
 	attachments *types.SandboxAttachments
 	createdAt   time.Time
@@ -108,11 +254,61 @@ var _ api.TTRPCSandboxService = (*Service)(nil)
 
 // NewService returns a sandbox service. sd ends the shim on ShutdownSandbox.
 func NewService(sd shutdown.Service) *Service {
+	return NewServiceWithLifecycle(sd, NewLifecycle(PrivateRuntimeRoot()))
+}
+
+// NewServiceWithLifecycle returns a sandbox service sharing lc with the task
+// service wrapper.
+func NewServiceWithLifecycle(sd shutdown.Service, lc *Lifecycle) *Service {
 	// The shim reaps its children itself, so go-runc must wait for the runc
 	// commands through the reaper. The task service sets the same value, but
 	// the sandbox service does not depend on it being created first.
 	gorunc.Monitor = reaper.Default
-	return &Service{shutdown: sd}
+	if lc == nil {
+		lc = NewLifecycle("")
+	}
+	return &Service{
+		shutdown:        sd,
+		lifecycle:       lc,
+		prepareWorkload: sandboxreclaim.PrepareWorkload,
+	}
+}
+
+// Lifecycle returns the per-shim sandbox lifecycle.
+func (s *Service) Lifecycle() *Lifecycle {
+	return s.lifecycle
+}
+
+func (s *Service) managed() bool {
+	return s.lifecycle != nil && s.lifecycle.Managed()
+}
+
+func (s *Service) callPrepareWorkload(bundle, id, podParent string, systemd bool) (string, error) {
+	if s.prepareWorkload != nil {
+		return s.prepareWorkload(bundle, id, podParent, systemd)
+	}
+	return sandboxreclaim.PrepareWorkload(bundle, id, podParent, systemd)
+}
+
+// validateManagedBundle checks that bundle resolves to the shim's bootstrap
+// sandbox bundle directory (its working directory), where SetupPrivateMounts
+// mounted the private runtime state and validated mount propagation.
+func validateManagedBundle(bundle string) error {
+	cwdInfo, err := os.Stat(".")
+	if err != nil {
+		return fmt.Errorf("failed to stat sandbox working directory: %w", err)
+	}
+	bundleInfo, err := os.Stat(bundle)
+	if err != nil {
+		return fmt.Errorf("failed to stat sandbox bundle %q: %w", bundle, err)
+	}
+	if !bundleInfo.IsDir() {
+		return fmt.Errorf("sandbox bundle %q is not a directory: %w", bundle, errdefs.ErrInvalidArgument)
+	}
+	if !os.SameFile(cwdInfo, bundleInfo) {
+		return fmt.Errorf("sandbox bundle %q does not match shim bootstrap directory: %w", bundle, errdefs.ErrInvalidArgument)
+	}
+	return nil
 }
 
 // RegisterTTRPC implements shim.TTRPCService.
@@ -139,6 +335,10 @@ func (s *Service) CreateSandbox(ctx context.Context, r *api.CreateSandboxRequest
 	if s.sandbox != nil {
 		return nil, errgrpc.ToGRPCf(errdefs.ErrAlreadyExists, "shim already hosts sandbox %q", s.sandbox.cfg.ID)
 	}
+	managed := s.managed()
+	if managed && s.lifecycle.IsStopping() {
+		return nil, errgrpc.ToGRPCf(errdefs.ErrFailedPrecondition, "sandbox %q: shim is stopping", r.GetSandboxID())
+	}
 	bundle := r.GetBundlePath()
 	if bundle == "" {
 		return nil, errgrpc.ToGRPCf(errdefs.ErrInvalidArgument, "sandbox %q: no bundle path", r.GetSandboxID())
@@ -148,6 +348,37 @@ func (s *Service) CreateSandbox(ctx context.Context, r *api.CreateSandboxRequest
 		return nil, errgrpc.ToGRPC(err)
 	}
 	log.G(ctx).WithField("id", cfg.ID).Warnf("%s is experimental: the pod sandbox runs without a pause container", BinaryName)
+
+	var (
+		setupOpts      setupOptions
+		workloadParent string
+		runtimeRoot    string
+		systemdCgroup  bool
+	)
+	if managed {
+		if err := validateManagedBundle(bundle); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+		opts, err := runc.ReadOptions(bundle)
+		if err != nil {
+			return nil, errgrpc.ToGRPCf(err, "failed to read the runc options")
+		}
+		systemdCgroup = opts.GetSystemdCgroup()
+		workloadParent, err = s.callPrepareWorkload(bundle, cfg.ID, cfg.CgroupParent, systemdCgroup)
+		if err != nil {
+			return nil, errgrpc.ToGRPCf(err, "failed to prepare sandbox workload cgroup")
+		}
+		setupCgroupsPath, err := CgroupsPath(workloadParent, cfg.ID, systemdCgroup)
+		if err != nil {
+			return nil, errgrpc.ToGRPCf(err, "invalid workload cgroup parent %q", workloadParent)
+		}
+		runtimeRoot = s.lifecycle.RuntimeRoot()
+		setupOpts = setupOptions{
+			cgroupsPath: setupCgroupsPath,
+			runtimeRoot: runtimeRoot,
+			runcOpts:    opts,
+		}
+	}
 
 	defer func() {
 		if retErr != nil {
@@ -160,7 +391,7 @@ func (s *Service) CreateSandbox(ctx context.Context, r *api.CreateSandboxRequest
 	// If anything below fails, the container process of a shared-PID pod is
 	// stopped before the deferred Cleanup. The failure may be the
 	// cancellation of ctx itself.
-	pins, p, err := setupNamespaces(ctx, bundle, cfg)
+	pins, p, err := setupNamespacesWith(ctx, bundle, cfg, setupOpts)
 	if err != nil {
 		return nil, errgrpc.ToGRPCf(err, "failed to set up the pod namespaces")
 	}
@@ -181,13 +412,16 @@ func (s *Service) CreateSandbox(ctx context.Context, r *api.CreateSandboxRequest
 	}
 
 	inst := &instance{
-		cfg:         cfg,
-		bundle:      bundle,
-		pins:        pins,
-		attachments: sandboxAttachments(cfg, pins, mounts),
-		createdAt:   time.Now(),
-		init:        p,
-		done:        make(chan struct{}),
+		cfg:            cfg,
+		bundle:         bundle,
+		workloadParent: workloadParent,
+		runtimeRoot:    runtimeRoot,
+		systemdCgroup:  systemdCgroup,
+		pins:           pins,
+		attachments:    sandboxAttachments(cfg, pins, mounts),
+		createdAt:      time.Now(),
+		init:           p,
+		done:           make(chan struct{}),
 	}
 	s.sandbox = inst
 	if p != nil {
@@ -230,12 +464,27 @@ func (s *Service) StartSandbox(ctx context.Context, r *api.StartSandboxRequest) 
 	if inst.stopped {
 		return nil, errgrpc.ToGRPCf(errdefs.ErrFailedPrecondition, "sandbox %q is stopped", inst.cfg.ID)
 	}
+	managed := s.managed()
+	if managed && s.lifecycle.IsStopping() {
+		return nil, errgrpc.ToGRPCf(errdefs.ErrFailedPrecondition, "sandbox %q is stopping", inst.cfg.ID)
+	}
 	if !inst.started && inst.init != nil {
 		if err := inst.init.runtime.Start(ctx, inst.init.id); err != nil {
 			return nil, errgrpc.ToGRPCf(err, "failed to start %s", InitBinary)
 		}
 	}
 	inst.started = true
+	if managed {
+		if err := s.lifecycle.MarkReady(TaskConfig{
+			SandboxID:      inst.cfg.ID,
+			Bundle:         inst.bundle,
+			WorkloadParent: inst.workloadParent,
+			RuntimeRoot:    inst.runtimeRoot,
+			SystemdCgroup:  inst.systemdCgroup,
+		}); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
+	}
 	return &api.StartSandboxResponse{
 		Pid:         0,
 		CreatedAt:   protobuf.ToTimestamp(inst.createdAt),
@@ -274,6 +523,11 @@ func (s *Service) StopSandbox(ctx context.Context, r *api.StopSandboxRequest) (*
 // its init. A release that failed is retried by the next stop. The caller
 // holds s.mu.
 func (s *Service) stop(ctx context.Context, inst *instance) error {
+	if s.managed() {
+		if err := s.lifecycle.BeginStop(ctx); err != nil {
+			return fmt.Errorf("failed to stop sandbox %q: %w", inst.cfg.ID, err)
+		}
+	}
 	if !inst.stopped {
 		exitedAt := time.Now()
 		if inst.init != nil {
@@ -340,7 +594,7 @@ func (s *Service) SandboxStatus(ctx context.Context, r *api.SandboxStatusRequest
 	switch {
 	case inst.stopped:
 		resp.ExitedAt = protobuf.ToTimestamp(inst.exitedAt)
-	case inst.started:
+	case inst.started && (!s.managed() || !s.lifecycle.IsStopping()):
 		resp.State = stateReady
 	}
 	if r.GetVerbose() {
@@ -391,6 +645,10 @@ func (s *Service) ShutdownSandbox(ctx context.Context, r *api.ShutdownSandboxReq
 			return nil, errgrpc.ToGRPC(err)
 		}
 		s.sandbox = nil
+	} else if s.managed() {
+		if err := s.lifecycle.BeginStop(ctx); err != nil {
+			return nil, errgrpc.ToGRPC(err)
+		}
 	}
 	s.shutdown.Shutdown()
 	return &api.ShutdownSandboxResponse{}, nil

@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
+	apitypes "github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/protobuf/proto"
 	"github.com/containerd/containerd/v2/pkg/protobuf/types"
@@ -45,18 +46,19 @@ const (
 )
 
 type commandConfig struct {
-	ID           string
-	RuntimePath  string
-	BundlePath   string
-	GRPCAddress  string
-	TTRPCAddress string
-	WorkDir      string
-	Args         []string
-	Opts         *types.Any
-	Env          []string
-	LogLevel     log.Level
-	Action       string // Either "start" or "delete"
-	SocketDir    string
+	ID            string
+	RuntimePath   string
+	BundlePath    string
+	GRPCAddress   string
+	TTRPCAddress  string
+	WorkDir       string
+	Args          []string
+	Opts          *types.Any
+	SandboxConfig *apitypes.LinuxSandboxConfig
+	Env           []string
+	LogLevel      log.Level
+	Action        string // Either "start" or "delete"
+	SocketDir     string
 }
 
 // command returns the shim command with the provided args and configuration.
@@ -144,6 +146,13 @@ func command(ctx context.Context, config *commandConfig) (*exec.Cmd, error) {
 		if config.Opts != nil {
 			if err := params.AddExtension(config.Opts); err != nil {
 				return nil, fmt.Errorf("unable to add runtime options extensions: %w", err)
+			}
+		}
+		if parent := config.SandboxConfig.GetHostCgroupParent(); parent != "" {
+			if err := params.AddExtension(&apitypes.LinuxSandboxConfig{
+				HostCgroupParent: parent,
+			}); err != nil {
+				return nil, fmt.Errorf("unable to add sandbox config extension: %w", err)
 			}
 		}
 

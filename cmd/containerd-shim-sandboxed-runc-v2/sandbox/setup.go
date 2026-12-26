@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/errdefs"
 	gorunc "github.com/containerd/go-runc"
 	"github.com/containerd/log"
@@ -137,6 +138,37 @@ func cgroupsPath(parent, id string) string {
 		return base + ":cri-containerd:" + id
 	}
 	return filepath.Join(parent, id)
+}
+
+// CgroupsPath validates parent and id against the cgroup driver and returns
+// the runc cgroups path under parent.
+func CgroupsPath(parent, id string, systemd bool) (string, error) {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\x00") {
+		return "", fmt.Errorf("invalid container id %q for cgroups path: %w", id, errdefs.ErrInvalidArgument)
+	}
+	if systemd && strings.ContainsRune(id, ':') {
+		return "", fmt.Errorf("invalid container id %q for systemd cgroups path: %w", id, errdefs.ErrInvalidArgument)
+	}
+	if parent == "" || strings.ContainsRune(parent, 0) || !strings.HasPrefix(parent, "/") {
+		return "", fmt.Errorf("cgroup parent %q must be an absolute path: %w", parent, errdefs.ErrInvalidArgument)
+	}
+	for _, seg := range strings.Split(parent, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("cgroup parent %q must not contain traversal segments: %w", parent, errdefs.ErrInvalidArgument)
+		}
+	}
+	clean := path.Clean(parent)
+	if clean == "/" {
+		return "", fmt.Errorf("cgroup parent %q must not be root: %w", parent, errdefs.ErrInvalidArgument)
+	}
+	isSlice := strings.HasSuffix(path.Base(clean), ".slice")
+	if systemd && !isSlice {
+		return "", fmt.Errorf("systemd cgroup driver requires a .slice parent, got %q: %w", parent, errdefs.ErrInvalidArgument)
+	}
+	if !systemd && isSlice {
+		return "", fmt.Errorf("cgroupfs driver does not accept a .slice parent %q: %w", parent, errdefs.ErrInvalidArgument)
+	}
+	return cgroupsPath(clean, id), nil
 }
 
 // podNamespaces returns the namespaces the setup creates and the shim pins:
@@ -247,6 +279,12 @@ func runcSpec(ctx context.Context, cfg *Config, rootfs, binary string, pins Pins
 	return s, nil
 }
 
+type setupOptions struct {
+	cgroupsPath string
+	runtimeRoot string
+	runcOpts    *options.Options
+}
+
 // setupNamespaces creates the pod namespaces through the setup runc container
 // in <bundle>/runc and pins them under <bundle>/ns (see initProcess). For an
 // ordinary pod it deletes the container before it returns. For a shared-PID
@@ -255,7 +293,11 @@ func runcSpec(ctx context.Context, cfg *Config, rootfs, binary string, pins Pins
 // a user namespaced pod with its own network namespace it first pins the user
 // namespace that owns that network namespace. On error it deletes the
 // container, and the Cleanup of the caller removes the pins.
-func setupNamespaces(ctx context.Context, bundle string, cfg *Config) (_ Pins, _ *initProcess, retErr error) {
+func setupNamespaces(ctx context.Context, bundle string, cfg *Config) (Pins, *initProcess, error) {
+	return setupNamespacesWith(ctx, bundle, cfg, setupOptions{})
+}
+
+func setupNamespacesWith(ctx context.Context, bundle string, cfg *Config, so setupOptions) (_ Pins, _ *initProcess, retErr error) {
 	podNS := podNamespaces(cfg)
 	if len(podNS) == 0 {
 		return Pins{}, nil, nil
@@ -266,9 +308,12 @@ func setupNamespaces(ctx context.Context, bundle string, cfg *Config) (_ Pins, _
 	}
 	// The container uses the runc, root and cgroup driver of the containers
 	// of the pod, from the runc options "shim start" persisted.
-	opts, err := runc.ReadOptions(bundle)
-	if err != nil {
-		return Pins{}, nil, fmt.Errorf("failed to read the runc options: %w", err)
+	opts := so.runcOpts
+	if so.runtimeRoot == "" {
+		opts, err = runc.ReadOptions(bundle)
+		if err != nil {
+			return Pins{}, nil, fmt.Errorf("failed to read the runc options: %w", err)
+		}
 	}
 	// The files in the bundle are created through an os.Root, which does not
 	// follow a symlink out of the bundle. The rootfs is not in the bundle
@@ -338,6 +383,9 @@ func setupNamespaces(ctx context.Context, bundle string, cfg *Config) (_ Pins, _
 	if err != nil {
 		return Pins{}, nil, err
 	}
+	if so.cgroupsPath != "" {
+		spec.Linux.CgroupsPath = so.cgroupsPath
+	}
 	config, err := json.Marshal(spec)
 	if err != nil {
 		return Pins{}, nil, err
@@ -346,8 +394,12 @@ func setupNamespaces(ctx context.Context, bundle string, cfg *Config) (_ Pins, _
 		return Pins{}, nil, fmt.Errorf("failed to write the container spec: %w", err)
 	}
 
+	runcRoot := opts.GetRoot()
+	if so.runtimeRoot != "" {
+		runcRoot = so.runtimeRoot
+	}
 	p := &initProcess{
-		runtime: process.NewRunc(opts.GetRoot(), dir, ns, opts.GetBinaryName(), opts.GetSystemdCgroup()),
+		runtime: process.NewRunc(runcRoot, dir, ns, opts.GetBinaryName(), opts.GetSystemdCgroup()),
 		id:      cfg.ID,
 		exited:  make(chan struct{}),
 	}

@@ -27,10 +27,19 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/containerd/containerd/v2/pkg/shim"
 )
 
 func main() {
+	args, err := bootstrapPrivateMounts(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", filepath.Base(os.Args[0]), err)
+		os.Exit(1)
+	}
+	os.Args = append(os.Args[:1], args...)
 	shim.RunShim(context.Background(), newManager())
 }
