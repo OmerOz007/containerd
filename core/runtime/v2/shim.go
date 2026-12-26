@@ -144,13 +144,27 @@ func loadShim(ctx context.Context, bundle *Bundle, onClose func()) (_ ShimInstan
 }
 
 func cleanupAfterDeadShim(ctx context.Context, id string, rt *runtime.NSMap[ShimInstance], events *exchange.Exchange, binaryCall *binary) {
-	ctx, cancel := timeout.WithContext(ctx, cleanupTimeout)
-	defer cancel()
-
 	log.G(ctx).WithField("id", id).Info("cleaning up after shim disconnected")
-	response, err := binaryCall.Delete(ctx)
-	if err != nil {
-		log.G(ctx).WithError(err).WithField("id", id).Warn("failed to clean up after shim disconnected")
+
+	var (
+		response *runtime.Exit
+		err      error
+	)
+	rctx, rcancel := timeout.WithContext(ctx, cleanupTimeout)
+	managed, rerr := reclaimManagedSandbox(rctx, binaryCall.bundle, id)
+	rcancel()
+	if rerr != nil {
+		log.G(ctx).WithError(rerr).WithField("id", id).Error("failed to reclaim managed sandbox after shim disconnected")
+	} else {
+		dctx, dcancel := timeout.WithContext(ctx, cleanupTimeout)
+		response, err = binaryCall.Delete(dctx)
+		dcancel()
+		if err != nil {
+			if managed {
+				binaryCall.bundle.reclaimState.Store(reclaimFailed)
+			}
+			log.G(ctx).WithError(err).WithField("id", id).Warn("failed to clean up after shim disconnected")
+		}
 	}
 
 	s, err := rt.Get(ctx, id)

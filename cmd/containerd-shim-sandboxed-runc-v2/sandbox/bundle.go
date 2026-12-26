@@ -28,6 +28,8 @@ import (
 
 	"github.com/moby/sys/mountinfo"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/opencontainers/selinux/go-selinux"
+	"github.com/opencontainers/selinux/go-selinux/label"
 	"golang.org/x/sys/unix"
 
 	"github.com/containerd/containerd/api/types"
@@ -97,12 +99,29 @@ func setupFiles(bundle string, cfg *Config) ([]*types.Mount, error) {
 		if err := root.Mkdir(sandboxfiles.ShmDir, 0o700); err != nil {
 			return nil, fmt.Errorf("failed to create %s: %w", shm, err)
 		}
-		if err := unix.Mount("shm", shm, "tmpfs", unix.MS_NOEXEC|unix.MS_NOSUID|unix.MS_NODEV, sandboxfiles.ShmMountData(cfg.ShmSize)); err != nil {
+		reclaim := PrivateRuntimeRoot() != ""
+		data := shmMountData(cfg, reclaim, selinux.GetEnabled())
+		if err := unix.Mount("shm", shm, "tmpfs", unix.MS_NOEXEC|unix.MS_NOSUID|unix.MS_NODEV, data); err != nil {
 			return nil, fmt.Errorf("failed to mount the pod shm at %s: %w", shm, err)
+		}
+		if reclaim {
+			if err := unix.Mount("", shm, "", unix.MS_PRIVATE, ""); err != nil {
+				_ = unix.Unmount(shm, unix.MNT_DETACH)
+				return nil, fmt.Errorf("failed to mark pod shm private at %s: %w", shm, err)
+			}
 		}
 		bind(sandboxfiles.DevShm, shm)
 	}
 	return mounts, nil
+}
+
+// The host cannot relabel a tmpfs private to the shim's mount namespace.
+func shmMountData(cfg *Config, private, selinuxEnabled bool) string {
+	data := sandboxfiles.ShmMountData(cfg.ShmSize)
+	if private && selinuxEnabled && cfg.SelinuxMountLabel != "" {
+		return label.FormatMountLabel(data, cfg.SelinuxMountLabel)
+	}
+	return data
 }
 
 // copyFile copies the host file src to name in root.
@@ -136,14 +155,23 @@ func Cleanup(ctx context.Context, bundle string) error {
 	}
 	defer root.Close()
 
-	var errs []error
-	for _, name := range []string{
+	unmountNames := []string{
 		filepath.Join(pinDir, string(specs.IPCNamespace)),
 		filepath.Join(pinDir, string(specs.UTSNamespace)),
 		filepath.Join(pinDir, string(specs.PIDNamespace)),
 		filepath.Join(pinDir, string(specs.UserNamespace)),
 		sandboxfiles.ShmDir,
-	} {
+	}
+	removeNames := []string{pinDir, runcDir, sandboxfiles.ShmDir, sandboxfiles.HostnameFile, sandboxfiles.HostsFile, sandboxfiles.ResolvConfFile}
+	// While a managed shim is still alive, runtime-state stays mounted for
+	// task RPCs until the shim exits and its mount namespace vanishes.
+	if PrivateRuntimeRoot() == "" {
+		unmountNames = append(unmountNames, runtimeStateDir)
+		removeNames = append(removeNames, runtimeStateDir)
+	}
+
+	var errs []error
+	for _, name := range unmountNames {
 		// The unmount takes a path and follows a symlink. A symlink is not
 		// a mount of the sandbox.
 		fi, err := root.Lstat(name)
@@ -177,7 +205,7 @@ func Cleanup(ctx context.Context, bundle string) error {
 		// Nothing is removed while one of the mounts is still in place.
 		return errors.Join(errs...)
 	}
-	for _, name := range []string{pinDir, runcDir, sandboxfiles.ShmDir, sandboxfiles.HostnameFile, sandboxfiles.HostsFile, sandboxfiles.ResolvConfFile} {
+	for _, name := range removeNames {
 		if err := root.RemoveAll(name); err != nil {
 			errs = append(errs, fmt.Errorf("failed to remove %s: %w", name, err))
 		}

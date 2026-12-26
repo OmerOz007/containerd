@@ -55,7 +55,7 @@ func (m *ShimManager) LoadExistingShims(ctx context.Context, stateDir string, ro
 			log.G(ctx).WithField("namespace", ns).WithError(err).Error("loading tasks in namespace")
 			continue
 		}
-		if err := m.cleanupWorkDirs(namespaces.WithNamespace(ctx, ns), rootDir); err != nil {
+		if err := m.cleanupWorkDirs(namespaces.WithNamespace(ctx, ns), stateDir, rootDir); err != nil {
 			log.G(ctx).WithField("namespace", ns).WithError(err).Error("cleanup working directory in namespace")
 			continue
 		}
@@ -115,7 +115,9 @@ func (m *ShimManager) loadShims(ctx context.Context, stateDir string) error {
 			}
 			if err := m.loadShim(ctx2, bundle); err != nil {
 				log.G(ctx2).WithError(err).Errorf("failed to load shim %s", bundle.Path)
-				bundle.Delete()
+				if derr := bundle.Delete(); derr != nil {
+					log.G(ctx2).WithError(derr).Errorf("failed to delete bundle %s", bundle.Path)
+				}
 				return nil
 			}
 			return nil
@@ -139,17 +141,20 @@ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
 	defer cancel()
 
 	// If we're on 1.6+ and specified custom path to the runtime binary, path will be saved in 'shim-binary-path' file.
-	if data, err := os.ReadFile(filepath.Join(bundle.Path, "shim-binary-path")); err == nil {
-		runtime = string(data)
-	} else if err != nil && !os.IsNotExist(err) {
-		log.G(ctx).WithError(err).Error("failed to read `runtime` path from bundle")
-	}
+	runtime = readShimBinaryPath(ctx, bundle.Path)
 
 	// Query runtime name from metadata store
 	if runtime == "" {
 		container, err := m.containers.Get(ctx, id)
 		if err != nil {
 			log.G(ctx).WithError(err).Errorf("loading container %s", id)
+			rctx, rcancel := timeout.WithContext(context.WithoutCancel(ctx), cleanupTimeout)
+			_, rerr := reclaimManagedSandbox(rctx, bundle, id)
+			rcancel()
+			if rerr != nil {
+				log.G(ctx).WithError(rerr).WithField("id", id).Error("failed to reclaim managed sandbox during load")
+				return errors.Join(err, rerr)
+			}
 			if err := mount.UnmountRecursive(filepath.Join(bundle.Path, "rootfs"), 0); err != nil {
 				log.G(ctx).WithError(err).Errorf("failed to unmount of rootfs %s", id)
 			}
@@ -160,14 +165,7 @@ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
 
 	runtime = m.resolveLoadRuntime(ctx, id, runtime)
 
-	binaryCall := shimBinary(bundle,
-		shimBinaryConfig{
-			runtime:      runtime,
-			address:      m.containerdAddress,
-			ttrpcAddress: m.containerdTTRPCAddress,
-			socketDir:    m.socketDir,
-			env:          m.env,
-		})
+	binaryCall := m.newShimBinary(bundle, runtime)
 	// TODO: It seems we can only call loadShim here if it is a sandbox shim?
 	shim, err := loadShimTask(ctx, bundle, func() {
 		log.G(ctx).WithField("id", id).Info("shim disconnected")
@@ -256,7 +254,7 @@ func loadShimTask(ctx context.Context, bundle *Bundle, onClose func()) (_ *shimT
 	return s, nil
 }
 
-func (m *ShimManager) cleanupWorkDirs(ctx context.Context, rootDir string) error {
+func (m *ShimManager) cleanupWorkDirs(ctx context.Context, stateDir, rootDir string) error {
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return err
@@ -281,6 +279,9 @@ func (m *ShimManager) cleanupWorkDirs(ctx context.Context, rootDir string) error
 		// this can happen on a reboot where /run for the bundle state is cleaned up
 		// but that persistent working dir is left
 		if _, err := m.shims.Get(ctx, dir); err != nil {
+			if hasPreservedManagedState(filepath.Join(stateDir, ns, dir)) {
+				continue
+			}
 			path := filepath.Join(rootDir, ns, dir)
 			if err := os.RemoveAll(path); err != nil {
 				log.G(ctx).WithError(err).Errorf("cleanup working dir %s", path)
@@ -312,11 +313,36 @@ func (m *ShimManager) resolveLoadRuntime(ctx context.Context, id, recorded strin
 // metadataRuntimeName returns the runtime name recorded for a container, or
 // for a sandbox when there is no container. It returns "" if neither exists.
 func (m *ShimManager) metadataRuntimeName(ctx context.Context, id string) string {
-	if c, err := m.containers.Get(ctx, id); err == nil {
-		return c.Runtime.Name
+	if m.containers != nil {
+		if c, err := m.containers.Get(ctx, id); err == nil {
+			return c.Runtime.Name
+		}
 	}
-	if sb, err := m.sandboxStore.Get(ctx, id); err == nil {
-		return sb.Runtime.Name
+	if m.sandboxStore != nil {
+		if sb, err := m.sandboxStore.Get(ctx, id); err == nil {
+			return sb.Runtime.Name
+		}
 	}
 	return ""
+}
+
+func readShimBinaryPath(ctx context.Context, bundlePath string) string {
+	data, err := os.ReadFile(filepath.Join(bundlePath, "shim-binary-path"))
+	if err == nil {
+		return string(data)
+	}
+	if !os.IsNotExist(err) {
+		log.G(ctx).WithError(err).Error("failed to read `runtime` path from bundle")
+	}
+	return ""
+}
+
+func (m *ShimManager) newShimBinary(bundle *Bundle, runtime string) *binary {
+	return shimBinary(bundle, shimBinaryConfig{
+		runtime:      runtime,
+		address:      m.containerdAddress,
+		ttrpcAddress: m.containerdTTRPCAddress,
+		socketDir:    m.socketDir,
+		env:          m.env,
+	})
 }

@@ -29,7 +29,9 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/containerd/cgroups/v3"
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
@@ -37,13 +39,16 @@ import (
 	"github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/errdefs"
+	"github.com/containerd/log"
 	"github.com/containerd/typeurl/v2"
 	"github.com/opencontainers/runtime-spec/specs-go/features"
+	"golang.org/x/sys/unix"
 
 	legacymanager "github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/manager"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-sandboxed-runc-v2/sandbox"
 	"github.com/containerd/containerd/v2/defaults"
+	"github.com/containerd/containerd/v2/internal/sandboxreclaim"
 	"github.com/containerd/containerd/v2/pkg/kernelversion"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/schedcore"
@@ -97,8 +102,7 @@ func newCommand(ctx context.Context, id, containerdAddress string, debug bool) (
 	}
 	cmd := exec.Command(self, args...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), "GOMAXPROCS=4")
-	cmd.Env = append(cmd.Env, "OTEL_SERVICE_NAME=containerd-shim-"+id)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "OTEL_SERVICE_NAME=containerd-shim-"+id)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
@@ -217,6 +221,101 @@ func (m *manager) Start(ctx context.Context, opts *bootapi.BootstrapParams) (_ *
 		cmd.ExtraFiles = append(cmd.ExtraFiles, s.f)
 	}
 
+	if _, statErr := os.Lstat(filepath.Join(cwd, sandboxreclaim.Marker)); statErr == nil {
+		return nil, fmt.Errorf("stale reclaim marker present in sandbox bundle %s: %w", cwd, errdefs.ErrFailedPrecondition)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat reclaim marker: %w", statErr)
+	}
+
+	var runcOpts options.Options
+	foundRuncOpts, err := opts.FindExtension(&runcOpts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch runc options: %w", err)
+	}
+
+	var linuxCfg types.LinuxSandboxConfig
+	foundLinuxCfg, err := opts.FindExtension(&linuxCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch linux sandbox config: %w", err)
+	}
+
+	useKernelBoundaries := false
+	if foundLinuxCfg && linuxCfg.GetHostCgroupParent() != "" {
+		eligible, err := sandboxreclaim.Eligible(runcOpts.GetShimCgroup(), linuxCfg.GetHostCgroupParent(), id, runcOpts.GetSystemdCgroup())
+		if err != nil {
+			return nil, err
+		}
+		useKernelBoundaries = eligible
+	}
+
+	var (
+		cgFD   *os.File
+		readyR *os.File
+		readyW *os.File
+	)
+	if useKernelBoundaries {
+		if err := sandbox.ValidatePrivateMountParent(cwd); err != nil {
+			return nil, err
+		}
+		cgFD, err = sandboxreclaim.PrepareControl(cwd, id, runcOpts.GetShimCgroup())
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if cgFD != nil {
+				_ = cgFD.Close()
+			}
+		}()
+		defer func() {
+			if retErr != nil {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				if _, rerr := sandboxreclaim.Reclaim(context.WithoutCancel(ctx), cwd, id); rerr != nil {
+					log.G(ctx).WithError(rerr).WithField("id", id).Warn("failed to reclaim sandbox after failed start")
+				}
+				if cerr := sandbox.Cleanup(context.WithoutCancel(ctx), cwd); cerr != nil {
+					log.G(ctx).WithError(cerr).WithField("id", id).Warn("failed to clean up sandbox bundle after failed start")
+				}
+			}
+		}()
+
+		if _, err := sandboxreclaim.PrepareWorkload(cwd, id, linuxCfg.GetHostCgroupParent(), runcOpts.GetSystemdCgroup()); err != nil {
+			return nil, err
+		}
+
+		readyR, readyW, err = os.Pipe()
+		if err != nil {
+			return nil, fmt.Errorf("create shim readiness pipe: %w", err)
+		}
+		defer readyR.Close()
+		defer func() {
+			if readyW != nil {
+				_ = readyW.Close()
+			}
+		}()
+
+		readyFD := 3 + len(cmd.ExtraFiles)
+		cmd.ExtraFiles = append(cmd.ExtraFiles, readyW)
+		cmd.Args = append(cmd.Args, privateMountReadyFDFlag+strconv.Itoa(readyFD))
+		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNS
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(cgFD.Fd())
+	}
+
+	if foundRuncOpts {
+		// The runc options are persisted in the bundle. The sandbox service
+		// reads them to create the sandbox runc container through the same
+		// runc, root and cgroup driver as the containers of the pod, and Stop
+		// reads them to delete that container once the shim is gone.
+		if err := runc.WriteOptions(cwd, &runcOpts); err != nil {
+			return nil, fmt.Errorf("failed to persist the runc options: %w", err)
+		}
+		if err := runc.WriteRuntime(cwd, runcOpts.GetBinaryName()); err != nil {
+			return nil, fmt.Errorf("failed to persist the runtime name: %w", err)
+		}
+	}
+
 	// The shim is spawned from a locked thread so that a core scheduling
 	// cookie created here is inherited by it; the thread is released on
 	// every path.
@@ -230,32 +329,33 @@ func (m *manager) Start(ctx context.Context, opts *bootapi.BootstrapParams) (_ *
 		return cmd.Start()
 	}()
 	goruntime.UnlockOSThread()
+	if readyW != nil {
+		_ = readyW.Close()
+		readyW = nil
+	}
+	if cgFD != nil {
+		_ = cgFD.Close()
+		cgFD = nil
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() {
-		if retErr != nil {
-			cmd.Process.Kill()
-		}
-	}()
+	if !useKernelBoundaries {
+		defer func() {
+			if retErr != nil {
+				cmd.Process.Kill()
+			}
+		}()
+	}
 	// make sure to wait after start
 	go cmd.Wait()
 
-	var runcOpts options.Options
-	if found, err := opts.FindExtension(&runcOpts); err != nil {
-		return nil, fmt.Errorf("failed to fetch runc options: %w", err)
-	} else if found {
-		// The runc options are persisted in the bundle. The sandbox service
-		// reads them to create the sandbox runc container through the same
-		// runc, root and cgroup driver as the containers of the pod, and Stop
-		// reads them to delete that container once the shim is gone.
-		if err := runc.WriteOptions(cwd, &runcOpts); err != nil {
-			return nil, fmt.Errorf("failed to persist the runc options: %w", err)
+	if useKernelBoundaries {
+		if err := waitReclaimReady(ctx, readyR); err != nil {
+			return nil, err
 		}
-		if err := runc.WriteRuntime(cwd, runcOpts.GetBinaryName()); err != nil {
-			return nil, fmt.Errorf("failed to persist the runtime name: %w", err)
-		}
+	} else if foundRuncOpts {
 		if shimCgroup := runcOpts.GetShimCgroup(); shimCgroup != "" {
 			cg, err := cgroupsv2.Load(shimCgroup)
 			if err != nil {
@@ -276,22 +376,47 @@ func (m *manager) Start(ctx context.Context, opts *bootapi.BootstrapParams) (_ *
 }
 
 // Stop is "shim delete". containerd runs it in a bundle once the shim that
-// served the bundle is gone: in the sandbox bundle, and in the bundle of every
-// container task that joined the shim. Stop does not tell the two apart and
-// runs both cleanups every time:
-//   - The runc task cleanup of containerd-shim-runc-v2 force-deletes the runc
-//     container of that id and detaches its rootfs. In a sandbox bundle that
-//     deletes the setup runc container, which a shared-PID pod or a failed
-//     setup leaves behind.
-//   - The sandbox cleanup unmounts the namespace pins and the shm tmpfs and
-//     removes the pod files. In a task bundle it does nothing.
+// served the bundle is gone:
+//   - For a managed sandbox bundle (sandbox-reclaim.json), Stop reclaims the
+//     owned cgroups and removes residual external files without invoking runc.
+//   - For a managed task bundle (sandbox-reclaim-task), containerd's daemon
+//     cleans up the task directly without spawning "shim delete"; Stop still
+//     guards direct CLI invocations by skipping legacy runc while unmounting
+//     the task rootfs and returning exit status.
+//   - For unmanaged bundles, Stop runs both the legacy runc task cleanup
+//     (force-deleting the runc container and detaching its rootfs) and the
+//     sandbox cleanup (unmounting pins/shm and removing pod files).
 func (m *manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
-	status, err := m.legacy.Stop(ctx, id)
-	cwd, cwdErr := os.Getwd()
-	if cwdErr != nil {
-		return status, errors.Join(err, cwdErr)
+	cwd, err := os.Getwd()
+	if err != nil {
+		return shim.StopStatus{}, err
 	}
-	return status, errors.Join(err, sandbox.Cleanup(ctx, filepath.Join(filepath.Dir(cwd), id)))
+	bundle := filepath.Join(filepath.Dir(cwd), id)
+
+	managed, err := sandboxreclaim.Reclaim(ctx, bundle, id)
+	if err != nil {
+		return shim.StopStatus{}, err
+	}
+	if managed {
+		if err := sandbox.Cleanup(ctx, bundle); err != nil {
+			return shim.StopStatus{}, err
+		}
+		return shim.StopStatus{
+			ExitedAt:   time.Now(),
+			ExitStatus: 128 + int(unix.SIGKILL),
+		}, nil
+	}
+
+	taskManaged, err := sandboxreclaim.IsManagedTask(bundle)
+	if err != nil {
+		return shim.StopStatus{}, err
+	}
+	if taskManaged {
+		return stopManagedTask(ctx, bundle), nil
+	}
+
+	status, err := m.legacy.Stop(ctx, id)
+	return status, errors.Join(err, sandbox.Cleanup(ctx, bundle))
 }
 
 // Info returns the runtime info of containerd-shim-runc-v2. CRI advertises

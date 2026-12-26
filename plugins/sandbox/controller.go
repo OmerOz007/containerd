@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -101,6 +103,43 @@ type controllerLocal struct {
 	state     string
 	shims     *v2.ShimManager
 	publisher events.Publisher
+
+	stateMountMu     sync.Mutex
+	stateMountReady  bool
+	ensureStateMount func(context.Context, string, sandbox.Sandbox) (bool, error)
+}
+
+const sandboxedRuncShimBinary = "containerd-shim-sandboxed-runc-v2"
+
+func isReclaimStateMountEligible(info sandbox.Sandbox, runtimeName string) bool {
+	if info.Config.GetLinux().GetHostCgroupParent() == "" {
+		return false
+	}
+	if info.Runtime.Name == plugins.RuntimeRuncV2 || runtimeName == plugins.RuntimeRuncV2 {
+		return true
+	}
+	return filepath.IsAbs(runtimeName) && filepath.Base(runtimeName) == sandboxedRuncShimBinary
+}
+
+func (c *controllerLocal) preparePrivateStateMount(ctx context.Context, info sandbox.Sandbox) {
+	c.stateMountMu.Lock()
+	defer c.stateMountMu.Unlock()
+	if c.stateMountReady {
+		return
+	}
+	ensure := c.ensureStateMount
+	if ensure == nil {
+		ensure = ensurePrivateStateMountForSandbox
+	}
+	ready, err := ensure(ctx, c.state, info)
+	if err != nil {
+		log.G(ctx).WithError(err).WithField("state", c.state).
+			Warn("sandbox reclaim private state mount not installed; managed reclaim launches will fail closed until state is isolated")
+		return
+	}
+	if ready {
+		c.stateMountReady = true
+	}
 }
 
 var _ sandbox.Controller = (*controllerLocal)(nil)
@@ -149,34 +188,47 @@ func (c *controllerLocal) Create(ctx context.Context, info sandbox.Sandbox, opts
 		return fmt.Errorf("sandbox %s already running: %w", sandboxID, errdefs.ErrAlreadyExists)
 	}
 
-	bundle, err := v2.NewBundle(ctx, c.root, c.state, sandboxID, info.Spec)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if retErr != nil {
-			bundle.Delete()
-		}
-	}()
-
 	// The shim manager accepts an absolute binary path in place of a
 	// runtime name.
 	runtimeName := info.Runtime.Name
 	if coptions.RuntimePath != "" {
 		runtimeName = coptions.RuntimePath
 	}
-	shim, err := c.shims.Start(ctx, sandboxID, bundle, runtime.CreateOpts{
+	if isReclaimStateMountEligible(info, runtimeName) {
+		c.preparePrivateStateMount(ctx, info)
+	}
+
+	bundle, err := v2.NewBundle(ctx, c.root, c.state, sandboxID, info.Spec)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			if err := bundle.Delete(); err != nil {
+				log.G(ctx).WithError(err).WithField("sandboxID", sandboxID).
+					Error("failed to delete sandbox bundle")
+			}
+		}
+	}()
+
+	shim, err := c.shims.StartSandbox(ctx, sandboxID, bundle, runtime.CreateOpts{
 		Spec:           info.Spec,
 		RuntimeOptions: info.Runtime.Options,
 		Runtime:        runtimeName,
 		TaskOptions:    nil,
-	})
+	}, info.Config.GetLinux())
 	if err != nil {
 		return fmt.Errorf("failed to start new shim for sandbox %s: %w", sandboxID, err)
 	}
 
 	svc, err := sandbox.NewClient(shim.Client())
 	if err != nil {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if derr := c.shims.Delete(dctx, sandboxID); derr != nil {
+			log.G(ctx).WithError(derr).WithField("sandboxID", sandboxID).
+				Error("failed to delete shim")
+		}
+		cancel()
 		return err
 	}
 
@@ -255,18 +307,31 @@ func (c *controllerLocal) Stop(ctx context.Context, sandboxID string, opts ...sa
 		req.TimeoutSecs = uint32(soptions.Timeout.Seconds())
 	}
 
-	svc, err := c.getSandbox(ctx, sandboxID)
+	shim, err := c.shims.Get(ctx, sandboxID)
 	if errdefs.IsNotFound(err) {
+		if _, rerr := c.shims.CleanupPreservedSandbox(ctx, c.state, sandboxID); rerr != nil {
+			return fmt.Errorf("failed to reclaim sandbox %s: %w", sandboxID, rerr)
+		}
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 
+	svc, err := sandbox.NewClient(shim.Client())
+	if err != nil {
+		return err
+	}
+
 	if _, err := svc.StopSandbox(ctx, req); err != nil {
-		err = errgrpc.ToNative(err)
-		if !errdefs.IsNotFound(err) && !errdefs.IsUnavailable(err) {
-			return fmt.Errorf("failed to stop sandbox: %w", err)
+		nativeErr := errgrpc.ToNative(err)
+		if !errdefs.IsNotFound(nativeErr) && !errdefs.IsUnavailable(nativeErr) && !errors.Is(err, ttrpc.ErrClosed) {
+			return fmt.Errorf("failed to stop sandbox: %w", nativeErr)
+		}
+		if errdefs.IsUnavailable(nativeErr) || errors.Is(err, ttrpc.ErrClosed) {
+			if rerr := c.shims.ReconcileStoppedManagedSandbox(ctx, shim, c.state, nativeErr); rerr != nil {
+				return fmt.Errorf("failed to stop sandbox: %w", rerr)
+			}
 		}
 	}
 
@@ -275,6 +340,16 @@ func (c *controllerLocal) Stop(ctx context.Context, sandboxID string, opts ...sa
 
 func (c *controllerLocal) Shutdown(ctx context.Context, sandboxID string) error {
 	svc, err := c.getSandbox(ctx, sandboxID)
+	if errdefs.IsNotFound(err) {
+		found, rerr := c.shims.CleanupPreservedSandbox(ctx, c.state, sandboxID)
+		if rerr != nil {
+			return fmt.Errorf("failed to reclaim sandbox %s: %w", sandboxID, rerr)
+		}
+		if found {
+			return nil
+		}
+		return err
+	}
 	if err != nil {
 		return err
 	}

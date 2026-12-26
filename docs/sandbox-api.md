@@ -354,7 +354,6 @@ the shim in the runtime handler:
 
 Requirements:
 
-- containerd running as root (rootless mode is not supported)
 - cgroup v2
 - Linux 5.3 or newer, and Linux 6.3 or newer for pods with a user namespace
 - runc 1.2 or newer, and runc 1.4 or newer for `user.*` sysctls, which also need a pod user namespace
@@ -365,6 +364,36 @@ shim copies `/etc/resolv.conf` of the node.
 The shim does not apply `config.resources` because kubelet sets the limits of the pod cgroup.
 
 The [package documentation](../cmd/containerd-shim-sandboxed-runc-v2/sandbox/doc.go) describes the implementation.
+
+#### Linux sandbox reclamation
+
+On supported Linux nodes, the pause-less runc shim isolates each sandbox in two cgroup v2 subtrees (control and
+workload) and a dedicated mount namespace. If the shim dies, containerd reclaims the sandbox without calling `runc`
+again or enumerating PIDs. The runtime handler above enables this behavior. The ordinary runc shim does not use this
+path.
+
+Kernel-enforced reclamation requires unified cgroup v2, `CLONE_INTO_CGROUP`, and `cgroup.kill`. Containerd also needs
+write access to both the control parent (`ShimCgroup`, default `/system.slice` on rootful hosts, outside kubelet's pod
+budget) and kubelet's pod cgroup parent.
+
+Rootful daemons with an identity root UID mapping work with cgroupfs or the host systemd driver. Rootless daemons work
+when they run as remapped UID 0 in a user namespace with effective `CAP_SYS_ADMIN`, the cgroupfs driver, an explicit
+delegated `ShimCgroup`, and kubelet's pod parent in the same delegation. Systemd can delegate a subtree for cgroupfs,
+whereas using the systemd driver via the user manager is not implemented. Before the launcher claims any cgroup, hosts
+without these capabilities, and remapped hosts with relative or unsafe parent inputs or without confirmed delegation,
+keep the existing runc lifecycle. On rootful hosts (including for an explicitly named nonexistent `ShimCgroup`), and on
+remapped hosts after delegation is confirmed, invalid placement fails the launch. Post-claim setup errors such as
+`clone3`, mount, or systemd failures fail the launch and trigger cleanup. They do not downgrade.
+
+Containerd isolates the sandbox controller state directory (`<state>/io.containerd.sandbox.controller.v1.shim`)
+automatically on the first eligible sandbox create. On an in-place upgrade over a shared state mount, drain any legacy
+sandboxes that still hold mounts under that directory. New sandboxes cannot start with reclamation while the state
+directory stays on a shared mount. Once those mounts are gone, the next create retries mount setup automatically without
+a containerd restart.
+
+See [Linux sandbox reclamation](sandbox-reclaim.md) for the full [launch contract](sandbox-reclaim.md#launch-contract),
+[mount boundary](sandbox-reclaim.md#automatic-mount-boundary), recovery model, and
+[rootless operation](sandbox-reclaim.md#rootless-operation).
 
 ### Minimal teaching example
 

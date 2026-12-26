@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -137,6 +138,12 @@ func NewBundle(ctx context.Context, root, state, id string, spec typeurl.Any) (b
 	return b, nil
 }
 
+const (
+	reclaimUnknown int32 = iota
+	reclaimSucceeded
+	reclaimFailed
+)
+
 // Bundle represents an OCI bundle
 type Bundle struct {
 	// ID of the bundle
@@ -145,10 +152,15 @@ type Bundle struct {
 	Path string
 	// Namespace of the bundle
 	Namespace string
+
+	reclaimState atomic.Int32
 }
 
 // Delete a bundle atomically
 func (b *Bundle) Delete() error {
+	if err := ensureManagedSandboxReclaimed(b); err != nil {
+		return err
+	}
 	work, werr := resolveWorkLink(b.Path)
 	rootfs := filepath.Join(b.Path, "rootfs")
 	if err := mount.UnmountRecursive(rootfs, 0); err != nil {

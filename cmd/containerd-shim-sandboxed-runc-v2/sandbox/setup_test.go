@@ -21,6 +21,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	gorunc "github.com/containerd/go-runc"
 	"github.com/moby/sys/mountinfo"
 	"github.com/moby/sys/userns"
@@ -44,6 +46,7 @@ import (
 	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/process"
 	"github.com/containerd/containerd/v2/contrib/seccomp"
 	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/internal/sandboxreclaim"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/netns"
 	"github.com/containerd/containerd/v2/pkg/oci"
@@ -56,6 +59,40 @@ func TestCgroupsPath(t *testing.T) {
 	assert.Equal(t, "/kubepods/burstable/pod1/"+testID, cgroupsPath("/kubepods/burstable/pod1", testID))
 	assert.Equal(t, "kubepods-burstable-pod1.slice:cri-containerd:"+testID, cgroupsPath("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice", testID))
 	assert.Equal(t, "test.slice:cri-containerd:"+testID, cgroupsPath("/test.slice", testID))
+}
+
+func TestValidatedCgroupsPath(t *testing.T) {
+	got, err := CgroupsPath("/kubepods/burstable/pod1/reclaim", "ctr1", false)
+	require.NoError(t, err)
+	assert.Equal(t, "/kubepods/burstable/pod1/reclaim/ctr1", got)
+
+	got, err = CgroupsPath("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1-reclaim.slice", "ctr1", true)
+	require.NoError(t, err)
+	assert.Equal(t, "kubepods-burstable-pod1-reclaim.slice:cri-containerd:ctr1", got)
+
+	for _, tc := range []struct {
+		name    string
+		parent  string
+		id      string
+		systemd bool
+	}{
+		{"systemd non-slice parent", "/kubepods/burstable/pod1/reclaim", "ctr1", true},
+		{"cgroupfs slice parent", "/kubepods.slice/kubepods-burstable-pod1.slice", "ctr1", false},
+		{"empty parent", "", "ctr1", false},
+		{"relative parent", "kubepods/pod1", "ctr1", false},
+		{"root parent", "/", "ctr1", false},
+		{"traversal parent", "/kubepods/../pod1", "ctr1", false},
+		{"empty id", "/kubepods/pod1", "", false},
+		{"dotdot id", "/kubepods/pod1", "..", false},
+		{"slash id", "/kubepods/pod1", "a/b", false},
+		{"colon id under systemd", "/kubepods.slice/kubepods-pod1.slice", "a:b", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CgroupsPath(tc.parent, tc.id, tc.systemd)
+			require.Error(t, err)
+			assert.True(t, errdefs.IsInvalidArgument(err), "got %v", err)
+		})
+	}
 }
 
 func TestRuncSpec(t *testing.T) {
@@ -292,6 +329,63 @@ func TestSetupNamespaces(t *testing.T) {
 	}
 	assertNoMountsUnder(t, bundle)
 	require.NoError(t, Cleanup(ctx, bundle))
+}
+
+func TestSetupNamespacesReclaim(t *testing.T) {
+	cfg := &Config{HostNetwork: true}
+	ctx, bundle := newPod(t, cfg)
+
+	// Prepare isolated control and pod cgroup parents under /sys/fs/cgroup.
+	cgBase := filepath.Join("/sys/fs/cgroup", cfg.ID)
+	ctrlParent := "/" + cfg.ID + "/ctrl"
+	podParent := "/" + cfg.ID + "/pod"
+	require.NoError(t, os.MkdirAll(filepath.Join("/sys/fs/cgroup", ctrlParent), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join("/sys/fs/cgroup", podParent), 0o755))
+	t.Cleanup(func() {
+		_, _ = sandboxreclaim.Reclaim(context.Background(), bundle, cfg.ID)
+		_ = os.Remove(filepath.Join("/sys/fs/cgroup", ctrlParent))
+		_ = os.Remove(filepath.Join("/sys/fs/cgroup", podParent))
+		_ = os.Remove(cgBase)
+	})
+	cfg.CgroupParent = podParent
+
+	ctrlFD, err := sandboxreclaim.PrepareControl(bundle, cfg.ID, ctrlParent)
+	require.NoError(t, err)
+	ctrlFD.Close()
+
+	workloadParent, err := sandboxreclaim.PrepareWorkload(bundle, cfg.ID, podParent, false)
+	require.NoError(t, err)
+	require.NotEqual(t, podParent, workloadParent)
+
+	privateRoot := RuntimeRoot(bundle)
+	require.NoError(t, os.MkdirAll(privateRoot, 0o700))
+
+	cgPath, err := CgroupsPath(workloadParent, cfg.ID, false)
+	require.NoError(t, err)
+	pins, c, err := setupNamespacesWith(ctx, bundle, cfg, setupOptions{
+		cgroupsPath: cgPath,
+		runtimeRoot: privateRoot,
+	})
+	require.NoError(t, err)
+	assert.Nil(t, c)
+	assert.Equal(t, Pins{IPC: filepath.Join(bundle, pinDir, "ipc")}, pins)
+
+	// Verify setup config.json used the derived workloadParent cgroupsPath.
+	rawSpec, err := os.ReadFile(filepath.Join(bundle, runcDir, "config.json"))
+	require.NoError(t, err)
+	var spec specs.Spec
+	require.NoError(t, json.Unmarshal(rawSpec, &spec))
+	require.NotNil(t, spec.Linux)
+	assert.Equal(t, filepath.Join(workloadParent, cfg.ID), spec.Linux.CgroupsPath)
+
+	// Verify runc used the private runtimeRoot.
+	assert.DirExists(t, filepath.Join(privateRoot, "testing"))
+
+	// Reclaim cleans up the managed cgroups.
+	managed, err := sandboxreclaim.Reclaim(ctx, bundle, cfg.ID)
+	require.NoError(t, err)
+	assert.True(t, managed)
+	assert.NoDirExists(t, filepath.Join("/sys/fs/cgroup", workloadParent))
 }
 
 // TestSetupNamespacesSymlink sets a pod up in a state directory behind a

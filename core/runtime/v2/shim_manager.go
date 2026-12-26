@@ -33,6 +33,7 @@ import (
 	"github.com/containerd/typeurl/v2"
 
 	bootapi "github.com/containerd/containerd/api/runtime/bootstrap/v1"
+	apitypes "github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/events/exchange"
 	"github.com/containerd/containerd/v2/core/metadata"
@@ -202,7 +203,17 @@ func (m *ShimManager) Env() []string {
 }
 
 // Start launches a new shim instance
-func (m *ShimManager) Start(ctx context.Context, id string, bundle *Bundle, opts runtime.CreateOpts) (_ ShimInstance, retErr error) {
+func (m *ShimManager) Start(ctx context.Context, id string, bundle *Bundle, opts runtime.CreateOpts) (ShimInstance, error) {
+	return m.start(ctx, id, bundle, opts, nil)
+}
+
+// StartSandbox launches a new sandbox shim instance with optional Linux sandbox
+// bootstrap metadata. Only HostCgroupParent is forwarded to the shim.
+func (m *ShimManager) StartSandbox(ctx context.Context, id string, bundle *Bundle, opts runtime.CreateOpts, cfg *apitypes.LinuxSandboxConfig) (ShimInstance, error) {
+	return m.start(ctx, id, bundle, opts, cfg)
+}
+
+func (m *ShimManager) start(ctx context.Context, id string, bundle *Bundle, opts runtime.CreateOpts, sandboxCfg *apitypes.LinuxSandboxConfig) (_ ShimInstance, retErr error) {
 	shouldInvokeShimBinary := false
 
 	var params = &bootapi.BootstrapResult{}
@@ -277,6 +288,11 @@ func (m *ShimManager) Start(ctx context.Context, id string, bundle *Bundle, opts
 		if err := os.WriteFile(filepath.Join(bundle.Path, "sandbox"), []byte(opts.SandboxID), 0600); err != nil {
 			return nil, err
 		}
+		if process, err := m.Get(ctx, opts.SandboxID); err == nil {
+			if err := markManagedTaskBundle(process.Bundle(), bundle.Path); err != nil {
+				return nil, err
+			}
+		}
 
 		if err := writeBootstrapParams(filepath.Join(bundle.Path, "bootstrap.json"), params); err != nil {
 			return nil, fmt.Errorf("failed to write bootstrap.json for bundle %s: %w", bundle.Path, err)
@@ -314,7 +330,7 @@ func (m *ShimManager) Start(ctx context.Context, id string, bundle *Bundle, opts
 		return shim, nil
 	}
 
-	shim, err := m.startShim(ctx, bundle, id, opts)
+	shim, err := m.startShim(ctx, bundle, id, opts, sandboxCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +360,7 @@ func sandboxShimExtensions(process ShimInstance) []*bootapi.Extension {
 	return sc.BootstrapResult().GetExtensions()
 }
 
-func (m *ShimManager) startShim(ctx context.Context, bundle *Bundle, id string, opts runtime.CreateOpts) (*shim, error) {
+func (m *ShimManager) startShim(ctx context.Context, bundle *Bundle, id string, opts runtime.CreateOpts, sandboxCfg *apitypes.LinuxSandboxConfig) (*shim, error) {
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return nil, err
@@ -368,7 +384,7 @@ func (m *ShimManager) startShim(ctx context.Context, bundle *Bundle, id string, 
 		socketDir:    m.socketDir,
 		env:          m.env,
 	})
-	shim, err := b.Start(ctx, typeurl.MarshalProto(topts), func() {
+	shim, err := b.Start(ctx, typeurl.MarshalProto(topts), sandboxCfg, func() {
 		log.G(ctx).WithField("id", id).Info("shim disconnected")
 
 		cleanupAfterDeadShim(context.WithoutCancel(ctx), id, m.shims, m.events, b)

@@ -21,6 +21,7 @@ package sandbox
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,13 +32,17 @@ import (
 	"time"
 
 	api "github.com/containerd/containerd/api/runtime/sandbox/v1"
+	"github.com/containerd/containerd/api/types"
+	"github.com/containerd/containerd/api/types/runc/options"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/errdefs/pkg/errgrpc"
 	gorunc "github.com/containerd/go-runc"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/containerd/containerd/v2/cmd/containerd-shim-runc-v2/runc"
 	"github.com/containerd/containerd/v2/pkg/shutdown"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 )
@@ -161,6 +166,285 @@ func TestShutdownSandboxOther(t *testing.T) {
 		t.Fatal("the shim must not shut down for another sandbox")
 	default:
 	}
+}
+
+func TestLifecycleFencingAndDrain(t *testing.T) {
+	lc := NewLifecycle("/tmp/bundle/runtime-state")
+	assert.True(t, lc.Managed())
+	assert.Equal(t, "/tmp/bundle/runtime-state", lc.RuntimeRoot())
+	assert.False(t, NewLifecycle("").Managed())
+
+	_, _, err := lc.BeginLaunch()
+	require.Error(t, err)
+	assert.True(t, errdefs.IsFailedPrecondition(err))
+
+	want := TaskConfig{
+		SandboxID:      testID,
+		Bundle:         "/tmp/bundle",
+		WorkloadParent: "/kubepods/pod1/reclaim",
+		RuntimeRoot:    "/tmp/bundle/runtime-state",
+	}
+	require.NoError(t, lc.MarkReady(want))
+
+	got, release, err := lc.BeginLaunch()
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	// BeginStop with canceled context keeps stopping fenced and returns ctx.Err.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, lc.BeginStop(canceledCtx), context.Canceled)
+	assert.True(t, lc.IsStopping())
+
+	// New launches are immediately fenced once stopping starts.
+	_, _, err = lc.BeginLaunch()
+	require.Error(t, err)
+	assert.True(t, errdefs.IsFailedPrecondition(err))
+
+	// BeginStop blocks until the in-flight launch releases.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- lc.BeginStop(context.Background())
+	}()
+	select {
+	case err := <-stopDone:
+		t.Fatalf("BeginStop returned before in-flight launch released: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	release()
+	release() // idempotent
+	select {
+	case err := <-stopDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("BeginStop did not return after release")
+	}
+
+	// MarkReady after stop is rejected.
+	err = lc.MarkReady(want)
+	require.Error(t, err)
+	assert.True(t, errdefs.IsFailedPrecondition(err))
+}
+
+func hostPodCreateRequest(id, bundle, cgroupParent string) *api.CreateSandboxRequest {
+	return &api.CreateSandboxRequest{
+		SandboxID:  id,
+		BundlePath: bundle,
+		Sandbox: &types.Sandbox{
+			SandboxID: id,
+			Config: &types.SandboxConfig{
+				Linux: &types.LinuxSandboxConfig{
+					HostCgroupParent: cgroupParent,
+					Namespaces: []*types.LinuxNamespace{
+						{Type: string(specs.NetworkNamespace), Scope: types.LinuxNamespace_SCOPE_NODE},
+						{Type: string(specs.IPCNamespace), Scope: types.LinuxNamespace_SCOPE_NODE},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestCreateSandboxReclaim(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("prepares workload, keeps original pod cgroup for metrics, and fences lifecycle", func(t *testing.T) {
+		bundle := t.TempDir()
+		t.Chdir(bundle)
+		require.NoError(t, runc.WriteOptions(bundle, &options.Options{SystemdCgroup: true}))
+
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(RuntimeRoot(bundle)))
+
+		var (
+			gotBundle  string
+			gotID      string
+			gotParent  string
+			gotSystemd bool
+		)
+		const (
+			origParent     = "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice"
+			workloadParent = "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice/kubepods-burstable-pod1-reclaim.slice"
+		)
+		s.prepareWorkload = func(b, id, podParent string, systemd bool) (string, error) {
+			gotBundle, gotID, gotParent, gotSystemd = b, id, podParent, systemd
+			return workloadParent, nil
+		}
+
+		_, err := s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, origParent))
+		require.NoError(t, err)
+		assert.Equal(t, bundle, gotBundle)
+		assert.Equal(t, testID, gotID)
+		assert.Equal(t, origParent, gotParent)
+		assert.True(t, gotSystemd)
+		require.NotNil(t, s.sandbox)
+		assert.Equal(t, origParent, s.sandbox.cfg.CgroupParent, "metrics stay on original pod cgroup")
+		assert.Equal(t, workloadParent, s.sandbox.workloadParent)
+		assert.Equal(t, RuntimeRoot(bundle), s.sandbox.runtimeRoot)
+		assert.True(t, s.sandbox.systemdCgroup)
+
+		// Fenced before StartSandbox.
+		_, _, err = s.Lifecycle().BeginLaunch()
+		require.Error(t, err)
+		assert.True(t, errdefs.IsFailedPrecondition(err))
+
+		_, err = s.StartSandbox(ctx, &api.StartSandboxRequest{SandboxID: testID})
+		require.NoError(t, err)
+
+		cfg, release, err := s.Lifecycle().BeginLaunch()
+		require.NoError(t, err)
+		assert.Equal(t, TaskConfig{
+			SandboxID:      testID,
+			Bundle:         bundle,
+			WorkloadParent: workloadParent,
+			RuntimeRoot:    RuntimeRoot(bundle),
+			SystemdCgroup:  true,
+		}, cfg)
+
+		// StopSandbox waits for in-flight launch to release.
+		stopDone := make(chan error, 1)
+		go func() {
+			_, err := s.StopSandbox(ctx, &api.StopSandboxRequest{SandboxID: testID})
+			stopDone <- err
+		}()
+		require.Eventually(t, func() bool { return s.Lifecycle().IsStopping() }, 2*time.Second, 5*time.Millisecond)
+		_, _, err = s.Lifecycle().BeginLaunch()
+		require.Error(t, err)
+		assert.True(t, errdefs.IsFailedPrecondition(err))
+
+		release()
+		require.NoError(t, <-stopDone)
+	})
+
+	t.Run("validates managed bundle matches bootstrap directory including symlink and HostIPC", func(t *testing.T) {
+		bootstrapDir := t.TempDir()
+		otherDir := t.TempDir()
+		t.Chdir(bootstrapDir)
+
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(RuntimeRoot(bootstrapDir)))
+		prepareCalled := false
+		s.prepareWorkload = func(string, string, string, bool) (string, error) {
+			prepareCalled = true
+			return "/kubepods/pod1/reclaim", nil
+		}
+
+		// Mismatched bundle is rejected before PrepareWorkload or setup (even with HostIPC).
+		_, err := s.CreateSandbox(ctx, hostPodCreateRequest(testID, otherDir, "/kubepods/pod1"))
+		require.Error(t, err)
+		assert.True(t, errdefs.IsInvalidArgument(errgrpc.ToNative(err)), "got %v", err)
+		assert.False(t, prepareCalled)
+		assert.Nil(t, s.sandbox)
+
+		// Equivalent resolved symlink path is accepted.
+		linkPath := filepath.Join(t.TempDir(), "bundle-link")
+		require.NoError(t, os.Symlink(bootstrapDir, linkPath))
+		_, err = s.CreateSandbox(ctx, hostPodCreateRequest(testID, linkPath, "/kubepods/pod1"))
+		require.NoError(t, err)
+		assert.True(t, prepareCalled)
+	})
+
+	t.Run("fenced stopping lifecycle rejects StartSandbox and reports not ready in SandboxStatus", func(t *testing.T) {
+		bundle := t.TempDir()
+		t.Chdir(bundle)
+
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(RuntimeRoot(bundle)))
+		s.prepareWorkload = func(string, string, string, bool) (string, error) {
+			return "/kubepods/pod1/reclaim", nil
+		}
+
+		// Case 1: Stop fails during drain after StartSandbox -> SandboxStatus must not report ready.
+		_, err := s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, "/kubepods/pod1"))
+		require.NoError(t, err)
+		_, err = s.StartSandbox(ctx, &api.StartSandboxRequest{SandboxID: testID})
+		require.NoError(t, err)
+
+		_, release, err := s.Lifecycle().BeginLaunch()
+		require.NoError(t, err)
+		defer release()
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = s.StopSandbox(canceledCtx, &api.StopSandboxRequest{SandboxID: testID})
+		require.Error(t, err)
+		assert.False(t, s.sandbox.stopped, "stop failed before marking stopped")
+		assert.True(t, s.Lifecycle().IsStopping())
+
+		status, err := s.SandboxStatus(ctx, &api.SandboxStatusRequest{SandboxID: testID})
+		require.NoError(t, err)
+		assert.Equal(t, stateNotReady, status.GetState(), "fenced sandbox must not report ready")
+
+		// StartSandbox must also reject when stopping even though inst.stopped is false.
+		_, err = s.StartSandbox(ctx, &api.StartSandboxRequest{SandboxID: testID})
+		require.Error(t, err)
+		assert.True(t, errdefs.IsFailedPrecondition(errgrpc.ToNative(err)), "got %v", err)
+
+		// Case 2: StartSandbox before first start when lifecycle is stopping must not mark started or touch init.
+		_, sd2 := shutdown.WithShutdown(ctx)
+		s2 := NewServiceWithLifecycle(sd2, NewLifecycle(RuntimeRoot(bundle)))
+		s2.sandbox = &instance{
+			cfg:  &Config{ID: testID},
+			init: &initProcess{}, // would panic if runtime.Start were invoked
+			done: make(chan struct{}),
+		}
+		require.NoError(t, s2.Lifecycle().BeginStop(ctx))
+		_, err = s2.StartSandbox(ctx, &api.StartSandboxRequest{SandboxID: testID})
+		require.Error(t, err)
+		assert.True(t, errdefs.IsFailedPrecondition(errgrpc.ToNative(err)), "got %v", err)
+		assert.False(t, s2.sandbox.started, "stopping sandbox must not be marked started")
+	})
+
+	t.Run("rejects prepare failure and driver mismatch", func(t *testing.T) {
+		bundle := t.TempDir()
+		t.Chdir(bundle)
+		require.NoError(t, runc.WriteOptions(bundle, &options.Options{SystemdCgroup: true}))
+
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(RuntimeRoot(bundle)))
+		s.prepareWorkload = func(string, string, string, bool) (string, error) {
+			return "", errors.New("boom")
+		}
+		_, err := s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, "/kubepods.slice/pod1.slice"))
+		require.Error(t, err)
+		assert.Nil(t, s.sandbox)
+
+		// Driver mismatch: systemd=true but non-.slice workload parent.
+		s.prepareWorkload = func(string, string, string, bool) (string, error) {
+			return "/kubepods/pod1/reclaim", nil
+		}
+		_, err = s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, "/kubepods.slice/pod1.slice"))
+		require.Error(t, err)
+		assert.True(t, errdefs.IsInvalidArgument(errgrpc.ToNative(err)), "got %v", err)
+		assert.Nil(t, s.sandbox)
+	})
+
+	t.Run("legacy compat launch without private runtime root skips PrepareWorkload", func(t *testing.T) {
+		bundle := t.TempDir()
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(""))
+		called := false
+		s.prepareWorkload = func(string, string, string, bool) (string, error) {
+			called = true
+			return "", errors.New("must not be called")
+		}
+		_, err := s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, "/kubepods/pod1"))
+		require.NoError(t, err)
+		assert.False(t, called)
+	})
+
+	t.Run("ShutdownSandbox without sandbox fences subsequent CreateSandbox", func(t *testing.T) {
+		bundle := t.TempDir()
+		t.Chdir(bundle)
+		_, sd := shutdown.WithShutdown(ctx)
+		s := NewServiceWithLifecycle(sd, NewLifecycle(RuntimeRoot(bundle)))
+		_, err := s.ShutdownSandbox(ctx, &api.ShutdownSandboxRequest{SandboxID: testID})
+		require.NoError(t, err)
+		_, err = s.CreateSandbox(ctx, hostPodCreateRequest(testID, bundle, "/kubepods/pod1"))
+		require.Error(t, err)
+		assert.True(t, errdefs.IsFailedPrecondition(errgrpc.ToNative(err)), "got %v", err)
+	})
 }
 
 // TestStopUninterruptible stops a shared-PID pod that has a process in
